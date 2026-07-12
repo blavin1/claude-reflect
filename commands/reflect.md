@@ -12,6 +12,7 @@ allowed-tools: Read, Edit, Write, Glob, Bash, Grep, AskUserQuestion, TodoWrite
 - `--dedupe`: Scan CLAUDE.md for similar entries and propose consolidations.
 - `--organize`: Analyze memory hierarchy and suggest reorganization across tiers.
 - `--include-tool-errors`: Include project-specific tool execution errors in scan (auto-enabled with `--scan-history`).
+- `--no-stalker`: Skip the agent-stalker database even if present; scan session transcripts only.
 - `--model MODEL`: Model for semantic analysis (default: `sonnet`). Use `haiku` for faster/cheaper runs or `opus` for maximum accuracy.
 
 ## Context
@@ -489,15 +490,77 @@ If user chooses "Yes, scan history", proceed as if `--scan-history` was passed.
 
 **If user passed `--scan-history`:**
 - FIRST: Load the queue (Step 1) - queued items are NEVER skipped
-- THEN: Scan ALL historical sessions for this project (Step 0.5)
-- Combine queue items + history scan results into working list
+- THEN: Try the agent-stalker fast path (Step 0.4), unless `--no-stalker`
+- THEN: Scan historical sessions for this project (Step 0.5) — full scan if
+  the fast path was unavailable, tool-rejections-only if it succeeded
+- Combine queue items + fast-path results + history scan results into working list
 - Proceed to Step 3 (Project-Aware Filtering)
+
+### Step 0.4: Agent-Stalker Fast Path (checked before every historical scan)
+
+If the [agent-stalker](https://github.com/ehartye/agent-stalker) observability
+plugin is installed, its SQLite database is a better history source than raw
+session transcripts: it survives Claude Code's transcript cleanup (default 30
+days), its `UserPromptSubmit` events contain no `isMeta` command expansions,
+and repeated tool failures are pre-recorded as `PostToolUseFailure` events.
+If its optional analysis sidecar has run, you also get frustration scores
+(higher-priority corrections), semantically clustered errors, and pivot
+signals ("that didn't work, trying another approach").
+
+**Skip this step entirely if the user passed `--no-stalker`.**
+
+**0.4a. Check availability:**
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/stalker_source.py" --check
+```
+
+If `available` is `false`, proceed to Step 0.5 (transcript scan) as usual.
+
+**0.4b. Extract learnings from the database:**
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/stalker_source.py" --project "$(pwd)" --days 30 --json
+```
+(Use the user's `--days N` value if provided.)
+
+The JSON result contains four lists:
+- `corrections` — queue-shaped items (same fields as hook captures, plus
+  `source: "agent-stalker"`, `session_id`, and `sentiment_score` when the
+  sidecar has run). Confidence is already boosted for frustrated messages.
+  Add these to the working list; they replace Step 0.5b's grep extraction.
+- `tool_errors` — aggregated failure patterns in the same shape as
+  `aggregate_tool_errors()`. These replace Step 0.5g's transcript re-parse.
+  When `source` is `"agent-stalker-clusters"`, the grouping is semantic
+  (HDBSCAN) — derive a `suggested_guideline` from the exemplar yourself.
+- `pivots` — assistant-side "changed approach" moments. Present these as
+  GUARDRAIL candidates ("approach X didn't work here") — they surface failed
+  approaches the user never explicitly corrected, which transcript grep for
+  user messages cannot find.
+- `triage` — analyzed sessions ranked by pain score. If non-empty, scan the
+  highest-pain sessions' transcripts FIRST in Step 0.5 (they are the most
+  likely to contain durable learnings).
+
+**0.4c. Narrow (don't skip) the transcript scan:**
+
+agent-stalker does NOT capture tool rejections (user denies a tool call and
+explains why) — claude-reflect's highest-confidence signal. So after the fast
+path, still run Step 0.5, but ONLY the tool-rejection extraction (0.5b-extra):
+skip the user-message grep (0.5b corrections came from the database) and skip
+0.5g (tool errors came from the database). Also fall back to the full Step 0.5
+scan for any period the database doesn't cover (check `status.session_count`
+and the earliest event timestamp if coverage is in doubt — the database only
+has data from after agent-stalker was installed).
+
+Dedup note: hook-queued items and database corrections come from the same
+prompts, so exact-duplicate messages WILL appear when both sources are active.
+Step 3.5 (semantic deduplication) handles them — prefer the queue item (it may
+carry user edits) and keep the higher confidence of the two.
 
 ### Step 0.5: Historical Scan (only with --scan-history)
 
 Scan past sessions for corrections missed by hooks. Useful for:
 - First-time /reflect installation (cold start)
 - Periodic deep review of past learnings
+- Tool-rejection extraction even when the agent-stalker fast path ran (Step 0.4c)
 
 **0.5a. Find ALL session files for this project:**
 
@@ -669,6 +732,10 @@ Then use AskUserQuestion to let user select which to keep.
 - You filtered items without user review
 
 **0.5g. Extract Tool Execution Errors (Project-Specific Only):**
+
+**SKIP this step if the Step 0.4 fast path already returned `tool_errors`** —
+the agent-stalker database records `PostToolUseFailure` events directly, so
+re-parsing transcripts here would only duplicate (worse-grouped) results.
 
 Scan session files for REPEATED tool execution errors that reveal project-specific context.
 

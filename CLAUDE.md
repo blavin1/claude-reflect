@@ -50,6 +50,7 @@ tests/                      → Test suite (pytest)
 - `scripts/extract_session_learnings.py`: Extracts user messages from session JSONL files
 - `scripts/extract_tool_rejections.py`: Extracts user corrections from tool rejections
 - `scripts/compare_detection.py`: Compare regex vs semantic detection on session data
+- `scripts/stalker_source.py`: Optional history source — extracts corrections, tool errors, pivots, and triage from an agent-stalker SQLite DB (`~/.claude/agent-stalker.db`) when that plugin is installed
 - `commands/reflect.md`: Main skill defining the /reflect workflow (memory hierarchy aware)
 - `commands/reflect-skills.md`: Skill discovery - AI-powered pattern detection from sessions
 

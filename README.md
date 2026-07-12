@@ -342,6 +342,29 @@ First time using claude-reflect? Run:
 
 This scans all your past sessions for corrections you made, so you don't lose learnings from before installation.
 
+### Agent-Stalker Integration (optional)
+
+If the [agent-stalker](https://github.com/ehartye/agent-stalker) observability
+plugin is installed, `/reflect --scan-history` automatically uses its SQLite
+event database (`~/.claude/agent-stalker.db`) instead of grepping raw session
+transcripts:
+
+- **No retention cliff** — the database outlives Claude Code's transcript
+  cleanup (default 30 days), so history scans keep working on old data
+- **Cleaner extraction** — prompts are captured by hook, with no `isMeta`
+  command-expansion false positives; tool failures are recorded as
+  `PostToolUseFailure` events instead of re-parsed from JSONL each run
+- **Richer signals** (when agent-stalker's optional analysis sidecar has run) —
+  frustration scores boost correction confidence, errors are clustered
+  semantically, and "pivot" signals surface failed approaches as guardrail
+  candidates
+- **Prioritized scanning** — triaged high-pain sessions are scanned first
+
+Transcripts are still scanned for tool rejections (agent-stalker doesn't
+capture those) and for history predating its installation. Opt out with
+`/reflect --no-stalker`. No configuration needed — detection is automatic via
+`scripts/stalker_source.py --check`.
+
 ### Smart Filtering
 
 Claude filters out:

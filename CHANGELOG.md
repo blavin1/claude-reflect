@@ -5,6 +5,25 @@ All notable changes to claude-reflect will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Agent-stalker integration** — `/reflect --scan-history` now uses the
+  [agent-stalker](https://github.com/ehartye/agent-stalker) SQLite event
+  database as its history source when the plugin is installed
+  - New `scripts/stalker_source.py`: read-only extraction of corrections
+    (`UserPromptSubmit` events run through existing pattern detection),
+    repeated tool failures (`PostToolUseFailure`), and — when the analysis
+    sidecar has run — sentiment-boosted confidence, semantically clustered
+    errors, pivot signals (guardrail candidates), and triage-based scan
+    prioritization
+  - History scans no longer limited by Claude Code's 30-day transcript
+    retention once agent-stalker is capturing
+  - Transcript scan is narrowed (not replaced): tool rejections and
+    pre-installation history still come from session JSONL files
+  - New `--no-stalker` flag to force transcript-only scanning
+  - Stdlib-only; no new dependencies; automatic detection, graceful fallback
+
 ## [3.1.0] - 2026-03-16
 
 ### Added
