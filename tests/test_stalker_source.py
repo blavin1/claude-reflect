@@ -221,19 +221,80 @@ class TestCorrections(StalkerSourceTestCase):
 
 
 class TestToolErrors(StalkerSourceTestCase):
-    def test_fallback_grouping_normalizes_digits(self):
+    def test_fallback_groups_by_project_pattern(self):
         conn = open_readonly(self.db_core)
         try:
             errors = fetch_tool_errors(conn, PROJECT, days=30, min_count=2)
         finally:
             conn.close()
-        # 3 connection-refused errors (different ports) group together;
-        # the one-off Read error is below min_count.
+        # 3 connection-refused errors (different ports) group under the
+        # connection_refused project pattern with its guideline; the one-off
+        # Read error matches no project-specific pattern and is dropped.
         self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["error_type"], "connection_refused")
         self.assertEqual(errors[0]["count"], 3)
         self.assertEqual(errors[0]["source"], "agent-stalker-events")
         self.assertEqual(errors[0]["confidence"], 0.85)
+        self.assertIn(".env", errors[0]["suggested_guideline"])
         self.assertTrue(errors[0]["sample_errors"])
+
+    def test_generic_and_excluded_errors_never_surface(self):
+        # Repeated errors that are Claude Code guardrails or generic Claude
+        # behavior must not become learnings even above min_count — this is
+        # the "Bash: exit code #" noise class from live testing.
+        db = Path(self.tmpdir.name) / "noise.db"
+        build_fixture_db(db, with_semantic=False)
+        conn = sqlite3.connect(str(db))
+        for i in range(3):
+            conn.execute(
+                "INSERT INTO events (session_id, hook_event_name, timestamp, tool_name, data) "
+                "VALUES ('sess-1', 'PostToolUseFailure', ?, 'Bash', ?)",
+                (NOW_MS, json.dumps({"error": "unexpected EOF while looking for matching quote"})),
+            )
+            conn.execute(
+                "INSERT INTO events (session_id, hook_event_name, timestamp, tool_name, data) "
+                "VALUES ('sess-1', 'PostToolUseFailure', ?, 'Bash', ?)",
+                (NOW_MS, json.dumps({"error": f"Exit code 1\n(eval):1: no matches found: /pattern{i}*"})),
+            )
+        conn.commit()
+        conn.close()
+
+        conn = open_readonly(db)
+        try:
+            errors = fetch_tool_errors(conn, PROJECT, days=30, min_count=2)
+        finally:
+            conn.close()
+        # Only the fixture's connection_refused pattern remains: the bash
+        # quoting errors are excluded, the glob failures match no project
+        # pattern.
+        self.assertEqual([e["error_type"] for e in errors], ["connection_refused"])
+
+    def test_excluded_cluster_exemplars_dropped(self):
+        # Sidecar clusters whose exemplar is a guardrail/generic error are
+        # dropped; project-specific exemplars gain a suggested guideline.
+        db = Path(self.tmpdir.name) / "clusters.db"
+        build_fixture_db(db, with_semantic=True)
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "INSERT INTO semantic_error_clusters (cluster_id, label, exemplar, size, session_spread) "
+            "VALUES (2, 'file not read guardrail', 'File has not been read yet', 3, 1)"
+        )
+        for event_id in (20, 21, 22):
+            conn.execute(
+                "INSERT INTO semantic_error_assignments (event_id, session_id, cluster_id) "
+                "VALUES (?, 'sess-1', 2)", (event_id,)
+            )
+        conn.commit()
+        conn.close()
+
+        conn = open_readonly(db)
+        try:
+            errors = fetch_tool_errors(conn, PROJECT, days=30, min_count=2)
+        finally:
+            conn.close()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["error_type"], "postgres connection refused")
+        self.assertIn(".env", errors[0]["suggested_guideline"])
 
     def test_empty_cluster_tables_fall_back_to_raw_events(self):
         # agent-stalker's migration 7 creates the semantic_* tables empty at

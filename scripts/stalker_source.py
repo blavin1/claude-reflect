@@ -39,6 +39,7 @@ Options:
 """
 import sys
 import os
+import re
 import json
 import sqlite3
 import argparse
@@ -50,7 +51,12 @@ from typing import Any, Dict, List, Optional
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from lib.reflect_utils import detect_patterns, get_claude_dir
+from lib.reflect_utils import (
+    detect_patterns,
+    get_claude_dir,
+    TOOL_ERROR_EXCLUDE_PATTERNS,
+    PROJECT_SPECIFIC_ERROR_PATTERNS,
+)
 
 # Sentiment: the analysis sidecar stores VADER-style scores in [-1, 1];
 # negative = frustration. A frustrated correction is a stronger learning
@@ -229,6 +235,22 @@ def fetch_corrections(
     return candidates
 
 
+def _is_excluded_error(error: str) -> bool:
+    """Claude Code guardrails and generic Claude behavior — never learnings."""
+    return any(
+        re.search(pattern, error, re.IGNORECASE)
+        for pattern in TOOL_ERROR_EXCLUDE_PATTERNS
+    )
+
+
+def _match_project_pattern(error: str):
+    """Return (error_type, suggested_guideline) if project-specific, else None."""
+    for error_type, pattern, guideline in PROJECT_SPECIFIC_ERROR_PATTERNS:
+        if re.search(pattern, error, re.IGNORECASE):
+            return error_type, guideline
+    return None
+
+
 def _clustered_tool_errors(
     conn: sqlite3.Connection,
     session_ids: Optional[List[str]],
@@ -256,15 +278,19 @@ def _clustered_tool_errors(
 
     results = []
     for row in conn.execute(sql, params):
+        exemplar = row["exemplar"] or ""
+        if _is_excluded_error(exemplar):
+            continue
+        matched = _match_project_pattern(exemplar)
         count = row["n"]
         confidence = 0.90 if count >= 5 else 0.85 if count >= 3 else 0.70
         results.append({
             "error_type": row["label"] or f"cluster-{row['cluster_id']}",
             "count": count,
-            "suggested_guideline": None,  # /reflect derives one from the exemplar
+            "suggested_guideline": matched[1] if matched else None,
             "confidence": confidence,
             "decay_days": 180,
-            "sample_errors": [(row["exemplar"] or "")[:200]],
+            "sample_errors": [exemplar[:200]],
             "source": "agent-stalker-clusters",
         })
     return results
@@ -276,10 +302,13 @@ def fetch_tool_errors(
     days: Optional[int],
     min_count: int,
 ) -> List[Dict[str, Any]]:
-    """Repeated tool failures, matching aggregate_tool_errors() output shape.
+    """Repeated project-specific tool failures, matching aggregate_tool_errors().
 
-    Prefers the sidecar's semantic clusters (grouped by meaning); falls back
-    to grouping raw PostToolUseFailure events by tool + first error line.
+    Prefers the sidecar's semantic clusters (grouped by meaning); falls back to
+    grouping raw PostToolUseFailure events by the matching project-specific
+    error pattern. Both paths apply the same exclude/keep filters as the
+    transcript-based extractor, so guardrail and generic-Claude errors never
+    surface as learnings.
     """
     session_ids = _project_session_ids(conn, project_dir)
     if session_ids is not None and not session_ids:
@@ -302,7 +331,11 @@ def fetch_tool_errors(
         sql += f" AND session_id IN {clause}"
         params.extend(id_params)
 
-    groups: Dict[str, List[str]] = {}
+    # Mirror extract_tool_errors(project_specific_only=True): drop guardrail/
+    # generic-Claude errors, keep only errors matching a project-specific
+    # pattern, and group by that pattern's error_type (which also normalizes
+    # away ports/paths/wording differences within a category).
+    groups: Dict[str, Dict[str, Any]] = {}
     for row in conn.execute(sql, params):
         try:
             data = json.loads(row["data"]) if row["data"] else {}
@@ -311,26 +344,31 @@ def fetch_tool_errors(
         error = data.get("error") or data.get("tool_response") or ""
         if not isinstance(error, str) or not error.strip():
             continue
-        # Group by tool + first line of the error, lowercased with digits
-        # stripped so ports/PIDs/paths don't split otherwise-equal errors.
-        first_line = error.strip().splitlines()[0][:120].lower()
-        normalized = "".join("#" if ch.isdigit() else ch for ch in first_line)
-        key = f"{row['tool_name'] or 'unknown'}: {normalized}"
-        groups.setdefault(key, []).append(error.strip())
+        error = error.strip()
+        if _is_excluded_error(error):
+            continue
+        matched = _match_project_pattern(error)
+        if matched is None:
+            continue
+        error_type, guideline = matched
+        group = groups.setdefault(
+            error_type, {"guideline": guideline, "samples": []}
+        )
+        group["samples"].append(error)
 
     results = []
-    for key, samples in groups.items():
-        count = len(samples)
+    for error_type, group in groups.items():
+        count = len(group["samples"])
         if count < min_count:
             continue
         confidence = 0.90 if count >= 5 else 0.85 if count >= 3 else 0.70
         results.append({
-            "error_type": key,
+            "error_type": error_type,
             "count": count,
-            "suggested_guideline": None,
+            "suggested_guideline": group["guideline"],
             "confidence": confidence,
             "decay_days": 180,
-            "sample_errors": [s[:200] for s in samples[:3]],
+            "sample_errors": [s[:200] for s in group["samples"][:3]],
             "source": "agent-stalker-events",
         })
     results.sort(key=lambda x: x["count"], reverse=True)
