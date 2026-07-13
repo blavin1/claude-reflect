@@ -365,6 +365,50 @@ capture those) and for history predating its installation. Opt out with
 `/reflect --no-stalker`. No configuration needed — detection is automatic via
 `scripts/stalker_source.py --check`.
 
+#### Keeping semantic data fresh (optional SessionEnd hook)
+
+Agent-stalker's analysis sidecar is recompute-on-demand — it doesn't run by
+itself, so its sentiment and pivot tables go stale between manual runs. If you
+have the sidecar installed (see agent-stalker's `analysis/README.md`), a
+`SessionEnd` hook keeps the cheap features current so every
+`/reflect --scan-history` sees up-to-date frustration scores and pivot signals:
+
+```json
+{
+  "env": {
+    "AGENT_STALKER_PYTHON": "/path/to/agent-stalker-venv/bin/python3"
+  },
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$(ls -d \"$HOME\"/.claude/plugins/cache/agent-stalker-dev/agent-stalker/*/analysis 2>/dev/null | sort -V | tail -1)\" && \"$AGENT_STALKER_PYTHON\" -m agent_stalker_analysis run --features sentiment,pivots 2>/dev/null || true",
+            "async": true,
+            "timeout": 120,
+            "statusMessage": "Updating agent-stalker sentiment/pivot analysis"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Add this to `~/.claude/settings.json` (merge with your existing `env`/`hooks`
+keys). Notes:
+
+- `sentiment,pivots` only need VADER, so the run takes about a second and is
+  safe to fire on every session end; it runs async and never blocks exit.
+- The version-sorted glob survives agent-stalker plugin updates (the cache path
+  contains the version number); adjust the marketplace segment
+  (`agent-stalker-dev`) if you installed from a different marketplace name.
+- The heavy `topics`/`errors` clustering loads an embedding model — leave those
+  to manual runs or the agent-stalker dashboard's "Enable semantic features"
+  button. Until clusters exist, `/reflect` falls back to grouping raw failure
+  events, which works without the sidecar entirely.
+
 ### Smart Filtering
 
 Claude filters out:
