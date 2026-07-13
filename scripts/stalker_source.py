@@ -285,8 +285,11 @@ def fetch_tool_errors(
     if session_ids is not None and not session_ids:
         return []
 
+    # The semantic tables are created empty at DB init (schema v7) and only
+    # fill once the analysis sidecar runs — so an empty result means "sidecar
+    # hasn't run", not "no errors". Fall back to raw events in that case.
     clustered = _clustered_tool_errors(conn, session_ids, min_count)
-    if clustered is not None:
+    if clustered:
         return clustered
 
     sql = (

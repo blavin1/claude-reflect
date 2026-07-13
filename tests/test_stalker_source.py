@@ -235,6 +235,35 @@ class TestToolErrors(StalkerSourceTestCase):
         self.assertEqual(errors[0]["confidence"], 0.85)
         self.assertTrue(errors[0]["sample_errors"])
 
+    def test_empty_cluster_tables_fall_back_to_raw_events(self):
+        # agent-stalker's migration 7 creates the semantic_* tables empty at
+        # DB init; they only fill when the analysis sidecar runs. Empty
+        # tables must not shadow the raw-event fallback.
+        db_empty_semantic = Path(self.tmpdir.name) / "empty-semantic.db"
+        build_fixture_db(db_empty_semantic, with_semantic=False)
+        conn = sqlite3.connect(str(db_empty_semantic))
+        conn.executescript("""
+            CREATE TABLE semantic_error_clusters (
+                cluster_id INTEGER PRIMARY KEY, label TEXT, exemplar TEXT,
+                size INTEGER, session_spread INTEGER
+            );
+            CREATE TABLE semantic_error_assignments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER,
+                session_id TEXT, cluster_id INTEGER
+            );
+        """)
+        conn.commit()
+        conn.close()
+
+        conn = open_readonly(db_empty_semantic)
+        try:
+            errors = fetch_tool_errors(conn, PROJECT, days=30, min_count=2)
+        finally:
+            conn.close()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["source"], "agent-stalker-events")
+        self.assertEqual(errors[0]["count"], 3)
+
     def test_semantic_clusters_preferred(self):
         conn = open_readonly(self.db_full)
         try:
